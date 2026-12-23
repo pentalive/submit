@@ -1,0 +1,495 @@
+SUBMIT
+A JCL-like batch subsystem for Linux
+
+Design Document, Revision 2
+20 December 2026
+
+
+======================================================================
+1. OVERVIEW
+======================================================================
+
+Submit is a stand-alone command that reads a JCL-style "deck" file and
+compiles it into an ordinary bash script. The script can be read,
+debugged, and run by hand. Submit is a compiler, not an interpreter:
+it parses the whole deck first, reports every error with a line number,
+and only then emits (and optionally runs) the script.
+
+    $ submit deckfile          compile and run
+    $ submit -n deckfile       compile, print script, do not run
+    $ submit -o out.sh deckfile   compile to a file, do not run
+
+Design goals:
+
+  - Familiar to anyone who knows IBM JCL (DD-style key=value
+    parameters, in any order, steps with DDs attached).
+  - Output is plain bash that a human can inspect.
+  - Every step is timed and logged with its return code.
+  - Cleanup always happens, even when the job fails.
+  - IBM's historical limits do not bind us: where bash already has a
+    facility (conditionals, loops) we use it.
+
+
+======================================================================
+2. DECK STRUCTURE
+======================================================================
+
+A deck is a text file. Any line beginning with // is a command. All
+other lines are either TMP/inline data (see section 4) or errors.
+
+    //JOB   ...        first statement, required
+    //TMP   ...        data lines ... //*
+    //EXE   ...        starts a step
+    //DEF   ...        attaches a file handle to the step above it
+    //END              last statement, required
+    //REM              Remark Lines
+
+A deck with no //END is a parse error. This protects against running a
+truncated deck half-finished.
+
+
+======================================================================
+3. COMMAND REFERENCE
+======================================================================
+
+----------------------------------------------------------------------
+3.1  //JOB
+----------------------------------------------------------------------
+
+    //JOB JOBNAME user=userid class=[A|B] print=printqueue
+
+
+Must be the first statement in the deck.
+
+  JOBNAME   Used as the prefix of the job directory and names the log
+            file JOBNAME.LOG. The log is printed to the print queue as
+            the last action of the job.
+
+  user=     The user the job runs as. Root may name any user. An
+            ordinary user may name only themselves. For root the
+            generated script is run with runuser -l (never prompts).
+
+  class=    A: runs regardless of load.
+            B: waits until the load average is below a setpoint, then
+               runs. Waiting (polling /proc/loadavg) matches how batch
+               queues behave. The setpoint lives in submit.rc.
+
+  print=    Print queue for disp=print files and the final log. If
+            omitted, the default print queue is used.
+
+  disp={print|mail}  either print the job to the printer or email it
+                     to a local user as nominated by the user= parameter
+
+
+----------------------------------------------------------------------
+3.2  //TMP
+----------------------------------------------------------------------
+
+    //TMP name [scope=step|job] [action=overwrite|append] [delim=XX]
+    ...lines of text or source code...
+    //*
+
+Creates a temporary file whose contents are the lines that follow, up
+to the terminator.
+
+  name      The literal file name, for example hello.c. There is no
+            mapping between a symbolic name and a file name.
+
+  scope=    job (default): created when the job starts, visible to
+                every step, deleted when the job ends.
+            step: binds to the next //EXE below it. Created just
+                before that step runs and removed right after it, even
+                if the step fails.
+
+  action=   overwrite (default): the body replaces any existing file.
+            append: the body is added to the end. This only matters
+            if the same name is declared twice in one deck, in which
+            case append concatenates the pieces.
+
+  delim=    Alternate terminator, in the style of IBM's DLM=. Use it
+            if the body itself must contain a line that is exactly //*
+
+Terminator rule: inside a TMP body, every line is data until a line
+that is exactly //* (or exactly the delim= value). Trailing spaces are
+stripped before comparing. So these are all safe as data:
+
+    //* comment        //*****        //END        //EXE ...
+
+A TMP with an empty body simply declares and creates an empty file.
+
+Persistence beyond the job is NOT a TMP feature. To keep a file, copy
+it out with an ordinary step (see 3.3). The file is still available to
+later steps in the job.
+
+Generated script detail: TMP bodies are written with quoted heredocs
+(<<'MARKER') so the shell never expands $ or backticks in source code.
+Submit picks a marker that does not occur in the body, so the deck's
+delimiter and the shell's never interact.
+
+----------------------------------------------------------------------
+3.3  //EXE
+----------------------------------------------------------------------
+
+    //EXE STEPNAME "command line"
+
+Defines a step. STEPNAME is required and must be unique in the deck.
+It appears in the log and can be referenced by conditions in a later
+iteration (section 9).
+
+The command string is emitted into a bash function, so ordinary shell
+syntax (&&, pipes, redirects, quoting) works as written. Every step
+runs with the job directory as its current directory, so a bare file
+name refers to a TMP file. Destinations outside the job must be
+absolute paths (or ~, expanded for the user= user).
+
+A step ends at the next //EXE or at //END. Everything between is
+the step's DEF list.
+
+Default error policy: the job stops at the first step with a nonzero
+return code, unless the step says onerror=continue.
+
+Example of saving a file for later use outside the batch:
+
+    //TMP totals.txt scope=job
+    1 2.5
+    3 4.0
+    //*
+    //EXE SAVE "cp totals.txt /home/batch/archive/totals.txt"
+    //EXE REPORT "./report"
+    //DEF handle=5 tempfile=totals.txt mode=read
+    //END
+
+totals.txt is created at job start, copied out by SAVE, and still
+present for REPORT. To append instead of overwrite, the step uses
+"cat totals.txt >> /home/batch/archive/totals.txt".
+
+----------------------------------------------------------------------
+3.4  //DEF
+----------------------------------------------------------------------
+
+    //DEF handle=N (file=path | tempfile=name | inline)
+          [mode=read|write|append] [disp=print|keep|delete]
+
+Attaches file handle N to the step it follows. DEFs follow their EXE,
+as in IBM JCL, and belong ONLY to that step. Each //EXE starts with an
+empty DEF set. If step 2 needs the same file as step 1, it repeats the
+DEF. Each step gets a fresh open of its files, so a step that reads
+handle 5 always starts at the top of the file.
+
+  handle=     0, 1, 2 redirect stdin, stdout, stderr. Handles 3 and up
+              are for the program to use. Bash accepts multi-digit
+              descriptors (12<file) although POSIX guarantees only 0-9.
+
+  file=       A path. Relative paths are inside the job directory.
+              Absolute paths (outside the job) are allowed, so a step
+              can write straight to storage with no copy step.
+
+  tempfile=   The name of a TMP file (job or step scope).
+
+  inline      The data lines follow the DEF, ending at //*, the same
+              terminator rule as TMP. Saves creating a TMP file for
+              small inputs.
+
+  mode=       read, write (default), or append.
+
+  disp=       print: send the file to the print queue at job end.
+              keep: leave the file in place (outside the job dir).
+              delete: remove at job end.
+              Disposition takes effect in the exit trap, after all
+              steps finish, so a failed job still prints what it made.
+
+How it works in the generated script: each DEF becomes a redirection on
+the step's call, using bash's N<file, N>file, N>>file forms:
+
+    run_step RUN step_RUN 5<totals.txt 1>out.txt
+
+The program just assumes the handle exists. In C, wrap it once:
+
+    FILE *in = fdopen(5, "r");
+    if (!in) { perror("fd 5"); return 1; }
+    fscanf(in, "%d %lf", &a, &b);
+
+(fscanf takes a FILE *, not a bare number. read(5, buf, n) also works
+with no wrapping.) If a program opens other files itself, the kernel
+may hand out 5 as a new descriptor, so a program relying on this
+convention should grab its handles first.
+
+Default for unredirected output: a step's stdout and stderr go to
+JOBDIR/STEPNAME.out (proposed, see open decisions). The log notes the
+file name.
+
+----------------------------------------------------------------------
+3.5  //END
+----------------------------------------------------------------------
+
+    //END
+
+Last statement. Closes the final step. Required.
+
+
+======================================================================
+4. DATA TERMINATOR (ONE RULE FOR ALL DATA)
+======================================================================
+
+TMP bodies and inline DEF data use the same rule: data runs until a
+line that is exactly //* (after stripping trailing whitespace), or
+exactly the delim= value if one was given. Using // as the prefix means
+every control line in the deck starts with //, and //* avoids the clash
+that /* would have with C block comments.
+
+The only remaining collision is a source line that is exactly //* by
+itself. Use delim= for that case.
+
+
+======================================================================
+5. PARSING MODEL
+======================================================================
+
+Because a step's DEFs follow its //EXE, a step cannot be finished
+until the next boundary is seen. The next //EXE is the sentinel, and
+//END is the sentinel for the last step. Submit therefore reads the
+whole deck before generating anything:
+
+    current_step = none
+    for each line:
+        EXE:  emit_step(current_step); current_step = new step
+        DEF:  error if no current_step; else add to its DEF list
+        TMP:  read body until terminator; store it
+              (job-scope TMPs go to a top-of-script list;
+               step-scope TMPs attach to the next EXE)
+        END:  emit_step(current_step); stop
+
+Only //EXE and //END close a step. A //TMP appearing between an EXE
+and its DEFs does not break the binding.
+
+Errors reported up front, with line numbers, before any step runs:
+
+  - DEF before any EXE
+  - tempfile= naming a TMP that does not exist
+  - duplicate step name
+  - missing //JOB first, or missing //END
+  - user= not permitted for the invoking user
+
+
+======================================================================
+6. GENERATED SCRIPT (SKETCH)
+======================================================================
+
+For this deck:
+
+    //JOB NIGHTLY user=batch class=B print=laser
+    //TMP hello.c scope=step
+    #include <stdio.h>
+    int main(void) { puts("hi"); return 0; }
+    //*
+    //EXE COMPILE "cc hello.c -o hello"
+    //TMP data.txt
+    1 2.5
+    3 4.0
+    //*
+    //EXE RUN "./hello"
+    //DEF handle=5 tempfile=data.txt mode=read
+    //DEF handle=1 file=out.txt disp=print
+    //END
+
+Submit emits roughly:
+
+    #!/bin/bash
+    JOBDIR=$(mktemp -d /tmp/NIGHTLY.XXXXXX) || exit 99
+    cd "$JOBDIR" || exit 99
+    LOG="$JOBDIR/NIGHTLY.LOG"
+    JOB_T0=$SECONDS
+
+    finish() {
+        echo "job elapsed=$((SECONDS-JOB_T0))s" >> "$LOG"
+        # disp=print files, then the log, to the print queue
+        lpr -P laser "$JOBDIR/out.txt" "$LOG"
+        rm -rf "$JOBDIR"
+    }
+    trap finish EXIT
+
+    run_step() {                 # run_step NAME function
+        local name=$1 fn=$2 t0=$SECONDS rc
+        "$fn"; rc=$?
+        echo "$(date '+%F %T') $name rc=$rc" \
+             "elapsed=$((SECONDS-t0))s" >> "$LOG"
+        return $rc
+    }
+
+    # job-scope TMP files
+    cat > data.txt <<'__SUBMIT_EOF_1__'
+    1 2.5
+    3 4.0
+    __SUBMIT_EOF_1__
+
+    step_COMPILE() { cc hello.c -o hello; }
+    step_RUN()     { ./hello; }
+
+    # step-scope TMP written just before its step, removed right after
+    cat > hello.c <<'__SUBMIT_EOF_2__'
+    #include <stdio.h>
+    int main(void) { puts("hi"); return 0; }
+    __SUBMIT_EOF_2__
+    run_step COMPILE step_COMPILE >COMPILE.out 2>&1; rc=$?
+    rm -f hello.c
+    [ $rc -eq 0 ] || exit $rc
+
+    run_step RUN step_RUN 5<data.txt 1>out.txt 2>RUN.err || exit $?
+
+Notes:
+
+  - The log is always written with an explicit >> "$LOG", so it is
+    never caught in a step's redirected stdout.
+  - Each step is a function, so DEF redirections attach to the call and
+    cannot leak into the next step.
+  - The whole job is timed, and the elapsed time is added to the log.
+  - The exit trap guarantees log printing and cleanup on success,
+    failure, or interruption. That is when the log matters most.
+  - Class B emits a wait loop before the first step, polling
+    /proc/loadavg against the setpoint from submit.rc.
+
+
+======================================================================
+7. JOB DIRECTORY AND SECURITY
+======================================================================
+
+  - The job directory is created with mktemp -d, using the job name as
+    a prefix, never a bare predictable /tmp/JOBNAME. This avoids name
+    collisions between jobs and symlink tricks in /tmp. A spool
+    directory such as /var/spool/submit with a job number (as JES
+    does) is an alternative.
+  - user= is restricted: root may name anyone, others only themselves.
+  - Files are created with umask 077 unless the deck says otherwise.
+  - The deck's EXE strings run as the job user and can do anything that
+    user can do. DEF file= with an absolute path adds no exposure
+    beyond what EXE already allows.
+
+
+======================================================================
+8. CONFIGURATION
+======================================================================
+
+  /etc/submit.rc        system defaults: default print queue, class B
+                        load setpoint, spool location, umask.
+  ~/.submitrc           optional per-user overrides.
+
+
+======================================================================
+9. SECOND ITERATION (NOT IN VERSION 1)
+======================================================================
+
+The following are deliberately deferred. They are compile-time wrappers
+around steps, so the two-pass parser handles them the same way it
+handles //EXE.
+
+9.1  Symbols
+    //SET name=value, with &name substitution. Built-ins resolved once
+    at job start: &JOBNAME, &JOBDIR, &DATE, &YEAR, &MONTH, &DAY.
+    This gives dated storage names without special TMP scopes:
+
+    //EXE SAVE "mkdir -p /srv/archive/&YEAR-&MONTH && cp totals.txt
+                /srv/archive/&YEAR-&MONTH/totals.txt"
+
+    (Priority is high, because it carries date-based naming.)
+
+9.2  Conditional blocks
+    IBM JCL offers COND= (backwards: step is skipped if the test is
+    true) and IF/THEN/ELSE/ENDIF (readable, tests RC, ABEND, and
+    whether a step ran). Submit adopts the readable form:
+
+    //IF COMPILE.RC = 0
+    //EXE RUN "./hello"
+    //ELSE
+    //EXE NOTIFY "echo compile failed"
+    //ENDIF
+
+    Emitted as an ordinary bash if around the step calls. Conditions
+    can test return codes with = != < > <= >= and combine with AND/OR.
+
+9.3  Looping blocks
+    IBM JCL has no loop; its workarounds are DD concatenation,
+    utility programs, or generating JCL. Submit uses bash's for:
+
+    //FOR f IN "/data/in/*.txt"
+    //EXE PROC "./convert"
+    //DEF handle=5 file=&f mode=read
+    //DEF handle=1 file=/data/out/&f.out mode=write
+    //ENDFOR
+
+    The body is a template. Each iteration gets fresh DEF opens.
+    Decisions:
+      - Step names must be unique in the log: PROC.1, PROC.2, or
+        PROC.<filename>.
+      - Default failure policy: stop at the first failed iteration;
+        onerror=continue on the FOR to keep going.
+      - Empty match: generate nullglob handling, run the body zero
+        times, and log that.
+      - Allow IF inside FOR and FOR inside IF. No FOR inside FOR at
+        first.
+
+9.4  Blocking (grouping of steps)
+    Treat a block as a named group of steps that can share a condition
+    or error policy and be referred to as a unit. (Details to be
+    settled: whether the group has its own return code, and whether
+    onerror= applies to the whole block.)
+
+9.5  Procedures
+    //PROC for reusable chunks, for example compile-and-go.
+
+9.6  Other possible additions
+    cond= on //EXE as a one-line alternative to IF; a third TMP action,
+    keep (create only if absent); flock around appends when concurrent
+    jobs write the same file.
+
+
+======================================================================
+10. OPEN DECISIONS (PROPOSED DEFAULTS, AWAITING CONFIRMATION)
+======================================================================
+
+  1. Unredirected stdout/stderr of a step: send to JOBDIR/STEPNAME.out
+     (proposed) versus interleave into the main log.
+  2. Inline DEF data uses the same //* terminator (proposed: yes).
+  3. A step-scope TMP is removed even if its step fails (proposed:
+     yes).
+  4. DEF file= may point to an absolute path outside the job directory
+     (proposed: yes).
+  5. Meaning of "blocking" in section 9.4 (interpretation to be
+     confirmed).
+
+
+======================================================================
+11. DESIGN HISTORY (WHAT CHANGED FROM THE FIRST OUTLINE)
+======================================================================
+
+  - DEFs are per step, following their EXE, as in IBM JCL.
+  - Steps are named: //EXE STEPNAME "command".
+  - TMP bodies end at //*, with delim= as the escape hatch.
+  - TMP scope: step and job only. Day, month, and year scopes were
+    dropped; persistence is an ordinary EXE copy step instead, so it
+    appears in the log with its own return code.
+  - TMP action=overwrite|append added.
+  - DEF keywords made consistent (handle, file, tempfile, inline, mode,
+    disp), and handles 0-2 allowed for stdin/stdout/stderr.
+  - Job directory now uses mktemp, not a predictable /tmp name.
+  - Conditionals, loops, blocking, symbols, and procedures moved to a
+    second iteration.
+
+
+======================================================================
+12. ORIGINAL NOTES RETAINED
+======================================================================
+
+  - The whole job runs under a time command, and the timing is added
+    to the log output.
+  - A submit.rc exists in /etc (or another appropriate directory).
+  - Alternatives for switching user: sudo -iu someuser, and runuser -l
+    someuser, which is made for this case and never prompts, so it
+    suits scripts.
+  - File handles work because file descriptors are inherited across
+    fork and exec, so the parent (usually the shell) can set up
+    descriptor 5 before the program starts:
+
+        ./myprog 5< input.txt       read-only as fd 5
+        ./myprog 6> out.txt         write
+        ./myprog 6>> out.txt        append
+        ./myprog 7<> file           read/write

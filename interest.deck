@@ -1,0 +1,46 @@
+//job interest user=rhudson class=B print=Canon_LBP122 disp=print
+
+//rem Source for intrest.c
+//tmp interest.c
+#include <stdio.h>
+
+int main(int argc, char ** argv) {
+
+   FILE *lpr=fdopen(5,"w");
+
+   int i;
+   float value, interest;
+
+   argc = argc;
+   argv = argv;
+   
+   value = 100.00;
+   interest = .5;
+
+   if (!lpr) { perror("fd 5"); return 1; }
+
+   fprintf(lpr,"\n\nInterest growth over 12 periods \n\n");
+   fprintf(lpr," Initial Value %8.2f\n",value);
+   fprintf(lpr," Interest      %8.2f\n",interest);
+   fprintf(lpr,"======================================\n\n");
+   for (i=1; i <= 12; i++) {
+   
+     value = value + (value * interest);
+     fprintf(lpr,"period %05d value %'8.2f\n",i,value);
+     
+   }
+   fprintf(lpr,"\n\n");
+}
+//*
+
+//rem compile step 
+//exe compile "cc -g -Wall -Wextra interest.c  -o interest"
+//def handle=2  file=compile.msgs   mode=write  disp=print
+//def handle=9  tempfile=interest.c mode=read   disp=print
+//def handle=10 file=interest.lst   mode=append disp=print
+
+//rem Execute the interest program
+//exe execute "./interest"
+//def handle=5 file=interest.txt mode=write disp=print
+
+//end

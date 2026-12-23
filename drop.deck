@@ -1,0 +1,37 @@
+//job drop user=rhudson class=b print=Canon_LBP122 disp=email
+
+//rem drop source
+//tmp drop.f
+C234567890
+      PROGRAM DROP
+C     CALCULATE T (TIME TO FALL FOR A RANGE OF HEIGHTS)
+      DOUBLEPRECISION X,T,G
+      
+      G = 9.8
+      X = 10.0
+      s = 1
+      WRITE (6,99)
+ 99   FORMAT (" I ",X,"DISTANCE   ",x,"TIME       ")
+      WRITE (6,98)
+ 98   FORMAT ("   ",x,"(meters)   ",x,"(seconds)  ")
+      WRITE (6,97)
+ 97   FORMAT ("===",X,"============",X,"============")
+ 10   T = SQRT(2.0 * X / G)
+      WRITE (6,'(XX F3.0 X F12.4 X F12.4)') s,X, T
+      X = X * 2
+      s = s + 1
+      IF (s .LT. 20) GOTO 10
+      END
+//*
+
+//rem Comile Drop
+//exe compile "gfortran drop.f -o drop"
+//def handle=2  file=compile.msgs  mode=write  disp=email
+//def handle=9  tempfile=drop.f    mode=read   disp=email
+//def handle=10 file=drop.lst      mode=append disp=email
+
+//rem Execute Drop
+//exe execute "./drop > drop.txt"
+//def handle=11 file=drop.txt mode=append disp=email
+
+//end
