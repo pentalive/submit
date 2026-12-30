@@ -1,4 +1,4 @@
-//job interest user=rhudson class=B print=Canon_LBP122 disp=print
+//job interest user=rhudson class=B print=yourprinter disp=print
 
 //rem Source for intrest.c
 //tmp interest.c
