@@ -1,4 +1,4 @@
-//job drop user=rhudson class=b print=Canon_LBP122 disp=email
+//job drop user=rhudson class=b print=localPrinter disp=email
 
 //rem drop source
 //tmp drop.f
