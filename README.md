@@ -240,4 +240,4 @@ Planned for a later iteration:
 
 ## License
 
-Not yet chosen.
+GPLv3 or later
